@@ -1,0 +1,308 @@
+// Prisma schema — Slack-clone domain model
+// Soft delete is implemented via `deletedAt` on entities that need it.
+// Indexes target the common access paths (channel feed, mentions, search).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================
+// Enums
+// =============================================================
+
+enum WorkspaceRole {
+  OWNER
+  ADMIN
+  MEMBER
+  GUEST
+}
+
+enum ChannelType {
+  PUBLIC
+  PRIVATE
+  DIRECT
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  EXPIRED
+  REVOKED
+}
+
+enum NotificationType {
+  MENTION
+  REPLY
+  CHANNEL_INVITE
+  WORKSPACE_INVITE
+  SYSTEM
+}
+
+enum PresenceStatus {
+  ONLINE
+  AWAY
+  OFFLINE
+}
+
+// =============================================================
+// User
+// =============================================================
+
+model User {
+  id            String         @id @default(uuid())
+  email         String         @unique
+  username      String         @unique
+  passwordHash  String
+  displayName   String?
+  avatarUrl     String?
+  bio           String?
+  presence      PresenceStatus @default(OFFLINE)
+  lastSeenAt    DateTime?
+  emailVerified Boolean        @default(false)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  memberships   Membership[]
+  messages      Message[]            @relation("MessageAuthor")
+  notifications Notification[]       @relation("NotificationRecipient")
+  refreshTokens RefreshToken[]
+  invitations   WorkspaceInvitation[] @relation("InvitedBy")
+  channelMembers ChannelMember[]
+  reactions     Reaction[]
+
+  @@index([email])
+  @@index([username])
+  @@index([deletedAt])
+}
+
+// =============================================================
+// Auth — refresh token rotation
+// =============================================================
+
+model RefreshToken {
+  id         String    @id @default(uuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
+  userAgent  String?
+  ip         String?
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  replacedBy String?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// =============================================================
+// Workspace
+// =============================================================
+
+model Workspace {
+  id          String  @id @default(uuid())
+  name        String
+  slug        String  @unique
+  description String?
+  iconUrl     String?
+  ownerId     String
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  memberships   Membership[]
+  channels      Channel[]
+  invitations   WorkspaceInvitation[]
+  notifications Notification[]
+
+  @@index([slug])
+  @@index([ownerId])
+  @@index([deletedAt])
+}
+
+model Membership {
+  id          String        @id @default(uuid())
+  userId      String
+  workspaceId String
+  role        WorkspaceRole @default(MEMBER)
+  joinedAt    DateTime      @default(now())
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, workspaceId])
+  @@index([workspaceId])
+  @@index([userId])
+}
+
+model WorkspaceInvitation {
+  id          String           @id @default(uuid())
+  workspaceId String
+  email       String
+  tokenHash   String           @unique
+  invitedById String
+  status      InvitationStatus @default(PENDING)
+  expiresAt   DateTime
+  createdAt   DateTime         @default(now())
+  acceptedAt  DateTime?
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  invitedBy User      @relation("InvitedBy", fields: [invitedById], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
+  @@index([email])
+  @@index([status])
+}
+
+// =============================================================
+// Channel
+// =============================================================
+
+model Channel {
+  id          String      @id @default(uuid())
+  workspaceId String
+  name        String
+  topic       String?
+  description String?
+  type        ChannelType @default(PUBLIC)
+  createdById String
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  workspace Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  members   ChannelMember[]
+  messages  Message[]
+
+  @@unique([workspaceId, name])
+  @@index([workspaceId])
+  @@index([type])
+  @@index([deletedAt])
+}
+
+model ChannelMember {
+  id        String   @id @default(uuid())
+  channelId String
+  userId    String
+  isAdmin   Boolean  @default(false)
+  // Cursor used to compute unread counts efficiently
+  lastReadMessageId String?
+  joinedAt  DateTime @default(now())
+
+  channel Channel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([channelId, userId])
+  @@index([userId])
+  @@index([channelId])
+}
+
+// =============================================================
+// Messages & Threads
+// =============================================================
+
+model Message {
+  id        String  @id @default(uuid())
+  channelId String
+  authorId  String
+  content   String
+  // Thread root: null for top-level messages, set to parent message id for replies
+  parentId  String?
+  // Soft-edit tracking
+  editedAt  DateTime?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  channel     Channel      @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  author      User         @relation("MessageAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  parent      Message?     @relation("ThreadReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies     Message[]    @relation("ThreadReplies")
+  attachments Attachment[]
+  reactions   Reaction[]
+  mentions    Mention[]
+
+  // Composite index for cursor pagination by (channelId, createdAt DESC, id DESC)
+  @@index([channelId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([parentId])
+  @@index([authorId])
+  @@index([deletedAt])
+  // Full-text GIN index on content is created via a custom SQL migration
+  // (see prisma/migrations/.../message_fts.sql) — Postgres FTS is not
+  // expressible in the Prisma schema language.
+}
+
+model Attachment {
+  id        String  @id @default(uuid())
+  messageId String
+  url       String
+  filename  String
+  mimeType  String
+  sizeBytes Int
+  width     Int?
+  height    Int?
+  createdAt DateTime @default(now())
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+}
+
+model Reaction {
+  id        String   @id @default(uuid())
+  messageId String
+  userId    String
+  emoji     String
+  createdAt DateTime @default(now())
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, userId, emoji])
+  @@index([messageId])
+}
+
+model Mention {
+  id        String   @id @default(uuid())
+  messageId String
+  userId    String
+  createdAt DateTime @default(now())
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, userId])
+  @@index([userId])
+}
+
+// =============================================================
+// Notifications
+// =============================================================
+
+model Notification {
+  id          String           @id @default(uuid())
+  recipientId String
+  workspaceId String?
+  channelId   String?
+  messageId   String?
+  type        NotificationType
+  payload     Json
+  readAt      DateTime?
+  createdAt   DateTime         @default(now())
+
+  recipient User       @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+
+  @@index([recipientId, readAt])
+  @@index([workspaceId])
+  @@index([createdAt])
+}
